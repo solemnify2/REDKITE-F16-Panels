@@ -1305,6 +1305,8 @@ def main():
 
     def work(status=None):
         """대기 ↔ 심 모드를 오가는 본체. 트레이 모드에서는 뒤 스레드에서 돕니다."""
+        nonlocal udp_sock
+
         def say(text):
             print("[Bridge] " + text)
             if status:
@@ -1341,6 +1343,9 @@ def main():
                                     watch_addrs=watch_addrs, debug=args.debug)
                             if STOP.is_set():
                                 break
+                            # 소켓 재생성: 멀티캐스트 재가입 + 버퍼 초기화
+                            udp_sock.close()
+                            udp_sock = create_dcs_socket()
                             say(WAITING)
                     except socket.timeout:
                         pass
