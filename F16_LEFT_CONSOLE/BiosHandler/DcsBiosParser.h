@@ -227,26 +227,20 @@ static void dcsBiosOnUpdate(uint16_t addr, uint16_t value) {
     setBacklightBrightness(pwm);
   }
   // --- UHF Display (string outputs → 7-seg) ---
-  // DCS 문자열 패턴: '*'(0x2A)=TEST, ' '/\0=OFF, 숫자=정상
+  // 주파수(DIG0~5)와 채널(DIG6~7) 독립 처리. '*'=전세그, 숫자=표시, 그외=공백
   else if (addr == DCSBIOS_UHF_CHAN_ADDR) {
     uhfChanBuf[0] = value & 0xFF;
     uhfChanBuf[1] = (value >> 8) & 0xFF;
-    if (uhfChanBuf[0] == '*') {         // TEST → lamp test (freq 쪽에서도 설정)
-      displayOn(true);
-      displayLampTest(true);
-    } else if (uhfChanBuf[0] == ' ' || uhfChanBuf[0] == 0) {  // OFF
-      displayLampTest(false);
-      displayOn(false);
+    displayOn(true);
+    if (uhfChanBuf[0] == '*') {
+      maxDigit(6, 8); maxDigit(7, 8);           // 전 세그먼트 (8)
     } else {
-      displayLampTest(false);
-      // " 1"~"20" → integer 1~20
       int ch = 0;
       for (int i = 0; i < 2; i++) {
         char c = uhfChanBuf[i];
         if (c >= '0' && c <= '9') ch = ch * 10 + (c - '0');
       }
-      displayOn(true);
-      displayChannel(ch);
+      displayChannel(ch);                        // 0 → 공백
     }
   }
   else if (addr >= DCSBIOS_UHF_FREQ_ADDR &&
@@ -255,23 +249,16 @@ static void dcsBiosOnUpdate(uint16_t addr, uint16_t value) {
     uhfFreqBuf[off]     = value & 0xFF;
     if (off + 1 < DCSBIOS_UHF_FREQ_LEN)
       uhfFreqBuf[off + 1] = (value >> 8) & 0xFF;
-    // 문자열 패턴 판별
-    bool lampTest = true, allBlank = true;
+    displayOn(true);
+    bool lampTest = true;
     for (int i = 0; i < DCSBIOS_UHF_FREQ_LEN; i++) {
       char c = uhfFreqBuf[i];
-      if (c != '*' && c != '.') lampTest = false;
-      if (c != ' ' && c != 0)  allBlank = false;
+      if (c != '*' && c != '.') { lampTest = false; break; }
     }
-    if (allBlank) {                     // OFF → 디스플레이 꺼짐
-      displayLampTest(false);
-      displayOn(false);
-    } else if (lampTest) {              // TEST → 전 세그먼트 점등
-      displayOn(true);
-      displayLampTest(true);
+    if (lampTest) {
+      for (uint8_t d = 0; d < 6; d++)           // 전 세그먼트 (8+DP)
+        maxDigit(d, d == 2 ? (8 | CB_DP) : 8);
     } else {
-      displayLampTest(false);
-      displayOn(true);
-      // "305.000" → 305000 kHz (소수점 제거)
       uint32_t khz = 0;
       bool valid = false;
       for (int i = 0; i < DCSBIOS_UHF_FREQ_LEN; i++) {
@@ -281,7 +268,7 @@ static void dcsBiosOnUpdate(uint16_t addr, uint16_t value) {
         else { valid = false; break; }
       }
       if (valid) displayFrequency(khz);
-      else       displayDashes();
+      else       for (uint8_t d = 0; d < 6; d++) maxDigit(d, CB_BLANK);
     }
   }
 }
