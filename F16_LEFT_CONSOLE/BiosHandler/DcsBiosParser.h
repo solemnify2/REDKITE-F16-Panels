@@ -130,9 +130,11 @@ static const uint16_t dcsBiosWatchAddrs[] = {
   DCSBIOS_UHF_FREQ_ADDR + 4, DCSBIOS_UHF_FREQ_ADDR + 6,
 };
 
-// UHF display string buffers
+// UHF display string buffers (deferred rendering — updated per-word, rendered at frame end)
 static char uhfFreqBuf[8] = {0};   // 7 chars + null
 static char uhfChanBuf[3] = {0};   // 2 chars + null
+static bool uhfFreqDirty = false;
+static bool uhfChanDirty = false;
 #define DCSBIOS_NUM_WATCH (sizeof(dcsBiosWatchAddrs) / sizeof(dcsBiosWatchAddrs[0]))
 
 static bool dcsBiosIsInteresting(uint16_t addr) {
@@ -227,21 +229,11 @@ static void dcsBiosOnUpdate(uint16_t addr, uint16_t value) {
     setBacklightBrightness(pwm);
   }
   // --- UHF Display (string outputs → 7-seg) ---
-  // 주파수(DIG0~5)와 채널(DIG6~7) 독립 처리. '*'=전세그, 숫자=표시, 그외=공백
+  // 버퍼만 갱신, 렌더링은 프레임 종료 시 일괄 처리 (모드 전환 깜빡임 방지)
   else if (addr == DCSBIOS_UHF_CHAN_ADDR) {
     uhfChanBuf[0] = value & 0xFF;
     uhfChanBuf[1] = (value >> 8) & 0xFF;
-    displayOn(true);
-    if (uhfChanBuf[0] == '*') {
-      maxDigit(6, 8); maxDigit(7, 8);           // 전 세그먼트 (8)
-    } else {
-      int ch = 0;
-      for (int i = 0; i < 2; i++) {
-        char c = uhfChanBuf[i];
-        if (c >= '0' && c <= '9') ch = ch * 10 + (c - '0');
-      }
-      displayChannel(ch);                        // 0 → 공백
-    }
+    uhfChanDirty = true;
   }
   else if (addr >= DCSBIOS_UHF_FREQ_ADDR &&
            addr <= DCSBIOS_UHF_FREQ_ADDR + 6) {
@@ -249,6 +241,33 @@ static void dcsBiosOnUpdate(uint16_t addr, uint16_t value) {
     uhfFreqBuf[off]     = value & 0xFF;
     if (off + 1 < DCSBIOS_UHF_FREQ_LEN)
       uhfFreqBuf[off + 1] = (value >> 8) & 0xFF;
+    uhfFreqDirty = true;
+  }
+}
+
+// ================================================================
+//  Frame-End UHF Display Render
+// ================================================================
+// 프레임 종료 시 버퍼가 완전히 갱신된 후 한 번만 렌더링.
+// 모드 전환(PRESET→GRD 등)에서 부분 갱신으로 인한 깜빡임을 방지.
+
+static void dcsBiosRenderUhf() {
+  if (uhfChanDirty) {
+    uhfChanDirty = false;
+    displayOn(true);
+    if (uhfChanBuf[0] == '*') {
+      maxDigit(6, 8); maxDigit(7, 8);
+    } else {
+      int ch = 0;
+      for (int i = 0; i < 2; i++) {
+        char c = uhfChanBuf[i];
+        if (c >= '0' && c <= '9') ch = ch * 10 + (c - '0');
+      }
+      displayChannel(ch);
+    }
+  }
+  if (uhfFreqDirty) {
+    uhfFreqDirty = false;
     displayOn(true);
     bool lampTest = true;
     for (int i = 0; i < DCSBIOS_UHF_FREQ_LEN; i++) {
@@ -256,7 +275,7 @@ static void dcsBiosOnUpdate(uint16_t addr, uint16_t value) {
       if (c != '*' && c != '.') { lampTest = false; break; }
     }
     if (lampTest) {
-      for (uint8_t d = 0; d < 6; d++)           // 전 세그먼트 (8+DP)
+      for (uint8_t d = 0; d < 6; d++)
         maxDigit(d, d == 2 ? (8 | CB_DP) : 8);
     } else {
       uint32_t khz = 0;
@@ -354,6 +373,7 @@ void processDcsBiosByte(uint8_t b) {
     case DCS_COUNT_HIGH:
       dcsBiosCount |= (uint16_t)b << 8;
       if (dcsBiosAddr == 0x5555 && dcsBiosCount == 0x5555) {
+        dcsBiosRenderUhf();               // 프레임 완료 — 디스플레이 일괄 렌더
         dcsBiosState = DCS_SYNC_1;
         break;
       }
