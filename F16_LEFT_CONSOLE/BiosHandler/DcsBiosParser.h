@@ -330,6 +330,7 @@ void processDcsBiosByte(uint8_t b) {
       dcsBiosSyncRun++;
       if (dcsBiosSyncRun >= 4) {
         //if (ALLOW_DEBUG) Serial.println("[DCS] Resync: found 0x55x4 in data stream");
+        dcsBiosRenderUhf();               // 프레임 경계 — 디스플레이 일괄 렌더
         dcsBiosState = DCS_ADDR_LOW;
         dcsBiosSyncRun = 0;
         return;
@@ -373,7 +374,6 @@ void processDcsBiosByte(uint8_t b) {
     case DCS_COUNT_HIGH:
       dcsBiosCount |= (uint16_t)b << 8;
       if (dcsBiosAddr == 0x5555 && dcsBiosCount == 0x5555) {
-        dcsBiosRenderUhf();               // 프레임 완료 — 디스플레이 일괄 렌더
         dcsBiosState = DCS_SYNC_1;
         break;
       }
