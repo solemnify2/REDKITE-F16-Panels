@@ -1026,6 +1026,11 @@ def ensure_console(title=None, show=True):
         return None
     if not _kernel32.GetConsoleCP():
         _kernel32.AllocConsole()
+        # 숨김 모드면 AllocConsole 직후 즉시 숨겨서 깜빡임 방지
+        if not show:
+            _hwnd = _kernel32.GetConsoleWindow()
+            if _hwnd:
+                _user32.ShowWindow(_hwnd, SW_HIDE)
         _reopen_stdio()
     elif sys.stdout is None:
         _reopen_stdio()
