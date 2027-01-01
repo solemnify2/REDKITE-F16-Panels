@@ -445,18 +445,47 @@ def wait_for_bms_gone(timeout=BMS_EXIT_WAIT):
 
 
 class ShmView:
-    """ctypes 로 공유 메모리를 스냅샷으로 읽는 래퍼.
+    """ctypes 로 공유 메모리를 읽는 래퍼.
 
-    snapshot() 은 섹션을 열어 전체를 복사한 뒤 곧바로 닫습니다.
-    핸들을 붙들지 않으므로 다른 프로세스(RTTClient 등)와 경합하지 않습니다.
+    - open()/refresh()/close(): 매핑을 유지하고 memcpy만 반복 (커널 호출 없음)
+    - snapshot(): 열기→복사→닫기 (1 회성 읽기나 종료 감지용)
     """
 
     def __init__(self, name, size):
         self.name, self.size = name, size
         self._data = None
+        self._view = 0
+        self._handle = 0
+
+    # -- persistent 모드 --
+
+    def open(self):
+        """섹션을 열고 매핑을 유지합니다. 이미 열려 있으면 no-op."""
+        if self._view:
+            return True
+        h = _kernel32.OpenFileMappingW(FILE_MAP_READ, False, self.name)
+        if not h:
+            return False
+        v = _kernel32.MapViewOfFile(h, FILE_MAP_READ, 0, 0, self.size)
+        if not v:
+            _kernel32.CloseHandle(h)
+            return False
+        self._handle = h
+        self._view = v
+        return True
+
+    def refresh(self):
+        """매핑된 뷰에서 memcpy만 수행합니다. 커널 호출 없음."""
+        if not self._view:
+            self._data = None
+            return False
+        self._data = ctypes.string_at(self._view, self.size)
+        return True
+
+    # -- snapshot 모드 (1 회성) --
 
     def snapshot(self):
-        """Open → memcpy → close. 핸들 보유 시간을 최소화합니다."""
+        """Open → memcpy → close. 종료 감지 등 1 회성 읽기용."""
         h = _kernel32.OpenFileMappingW(FILE_MAP_READ, False, self.name)
         if not h:
             self._data = None
@@ -470,6 +499,8 @@ class ShmView:
         _kernel32.UnmapViewOfFile(v)
         _kernel32.CloseHandle(h)
         return True
+
+    # -- 공통 --
 
     @property
     def ok(self):
@@ -491,6 +522,12 @@ class ShmView:
         return self.read(offset, 1)[0] != 0
 
     def close(self):
+        if self._view:
+            _kernel32.UnmapViewOfFile(self._view)
+            self._view = 0
+        if self._handle:
+            _kernel32.CloseHandle(self._handle)
+            self._handle = 0
         self._data = None
 
 
@@ -621,25 +658,37 @@ def run_bms(devices, mfd, hz=20, debug=False):
     iv   = ShmView(IV_NAME, IV_SIZE)
     rx_bufs = {}
     shm_connected = shm2_connected = iv_connected = False
+    cycle = 0
     print(f"[BMS] Update rate: {hz} Hz")
+
+    # shm/shm2: 매핑 유지 (커널 호출 없이 memcpy만 반복)
+    if not shm.open():
+        return
 
     try:
         while not STOP.is_set():
-            # 매 사이클 snapshot: 열기→복사→닫기 (핸들을 붙들지 않음)
-            if not shm.snapshot():
-                return
+            shm.refresh()
             if not shm_connected:
                 print("[BMS] shared memory connected")
                 shm_connected = True
-            if shm2.snapshot() and not shm2_connected:
-                print("[BMS] FlightData2 connected")
-                shm2_connected = True
-            if iv.snapshot() and not iv_connected:
-                print("[BMS] IntelliVibe connected")
-                iv_connected = True
+            if shm2.open():
+                shm2.refresh()
+                if not shm2_connected:
+                    print("[BMS] FlightData2 connected")
+                    shm2_connected = True
+
+            # IV: 매 초 snapshot으로 종료 감지 (52B, 경량)
+            if cycle % hz == 0:
+                if iv.snapshot():
+                    if not iv_connected:
+                        print("[BMS] IntelliVibe connected")
+                        iv_connected = True
+                elif iv_connected:
+                    print("[BMS] IntelliVibe lost — BMS exited?")
+                    return
+            cycle += 1
 
             try:
-                # IntelliVibe: BMS 가 종료 플래그를 세우면 즉시 복귀
                 if iv.ok and iv.flag(OFF_IV_IS_EXIT_GAME):
                     print("[BMS] IsExitGame detected")
                     return
@@ -675,6 +724,9 @@ def run_bms(devices, mfd, hz=20, debug=False):
     except KeyboardInterrupt:
         raise
     finally:
+        shm.close()
+        shm2.close()
+        iv.close()
         for dev in devices:
             dev.reset()
         mfd.reset()
@@ -839,7 +891,7 @@ NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x01, 0x02, 0x04
 IMAGE_ICON          = 1
 LR_LOADFROMFILE     = 0x0010
 LR_DEFAULTSIZE      = 0x0040
-MF_STRING, MF_SEPARATOR, MF_GRAYED = 0x0000, 0x0800, 0x0001
+MF_STRING, MF_SEPARATOR, MF_GRAYED, MF_CHECKED = 0x0000, 0x0800, 0x0001, 0x0008
 TPM_RIGHTBUTTON     = 0x0002
 SW_HIDE, SW_SHOW, SW_RESTORE = 0, 5, 9
 CW_USEDEFAULT       = -0x80000000
@@ -985,6 +1037,52 @@ def ensure_console(title=None, show=True):
     return hwnd or None
 
 
+# ================================================================
+#  Autostart — 윈도우 시작 시 자동 실행
+# ================================================================
+
+import winreg
+
+_AUTOSTART_KEY  = r'Software\Microsoft\Windows\CurrentVersion\Run'
+_AUTOSTART_NAME = 'Redkite Bridge'
+
+def _autostart_cmd():
+    """레지스트리에 저장할 실행 명령을 반환합니다."""
+    if getattr(sys, 'frozen', False):
+        # PyInstaller exe
+        return f'"{sys.executable}"'
+    # Python 스크립트 — pythonw 로 실행
+    exe = sys.executable
+    base = os.path.basename(exe).lower()
+    if base.startswith('python') and not base.startswith('pythonw'):
+        exe = os.path.join(os.path.dirname(exe),
+                           os.path.basename(exe).replace('python', 'pythonw', 1))
+    return f'"{exe}" "{os.path.abspath(__file__)}"'
+
+def _is_autostart():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_KEY) as key:
+            winreg.QueryValueEx(key, _AUTOSTART_NAME)
+            return True
+    except FileNotFoundError:
+        return False
+
+def _toggle_autostart():
+    enable = not _is_autostart()
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_KEY,
+                        0, winreg.KEY_SET_VALUE) as key:
+        if enable:
+            winreg.SetValueEx(key, _AUTOSTART_NAME, 0, winreg.REG_SZ,
+                              _autostart_cmd())
+            print(f"[Autostart] 등록: {_autostart_cmd()}")
+        else:
+            try:
+                winreg.DeleteValue(key, _AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
+            print("[Autostart] 해제")
+
+
 class Tray:
     """Windows 알림 영역(트레이) 아이콘."""
 
@@ -1003,11 +1101,11 @@ class Tray:
         self._was_selecting = False
         self._mode_text = ''
 
-    def item(self, label, action=None):
-        self.items.append((label, action))
+    def item(self, label, action=None, check_fn=None):
+        self.items.append((label, action, check_fn))
 
     def separator(self):
-        self.items.append((None, None))
+        self.items.append((None, None, None))
 
     def toggle_console(self):
         if self._console:
@@ -1084,11 +1182,13 @@ class Tray:
 
     def _popup(self):
         menu = _user32.CreatePopupMenu()
-        for i, (label, action) in enumerate(self.items):
+        for i, (label, action, check_fn) in enumerate(self.items):
             if label is None:
                 _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             else:
                 flags = MF_STRING | (0 if action else MF_GRAYED)
+                if check_fn and check_fn():
+                    flags |= MF_CHECKED
                 _user32.AppendMenuW(menu, flags, self.FIRST_ID + i, label)
         pos = wt.POINT()
         _user32.GetCursorPos(ctypes.byref(pos))
@@ -1164,11 +1264,12 @@ def run_tray(work, title='Redkite Bridge'):
     icon = Tray(TRAY_ICON, title, title=title)
     icon.item(title)
     icon.separator()
+    icon.item('윈도우 시작 시 자동 실행', _toggle_autostart, _is_autostart)
     icon.item('콘솔 보기/숨기기', icon.toggle_console)
     icon.item('종료', icon.stop)
 
     def status(text):
-        icon.items[0] = (text, None)
+        icon.items[0] = (text, None, None)
         icon.set_tooltip('%s — %s' % (title, text))
         icon._mode_text = text
         _kernel32.SetConsoleTitleW('%s — ▶ %s' % (title, text))
